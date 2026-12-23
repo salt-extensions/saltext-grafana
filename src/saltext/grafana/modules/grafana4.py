@@ -20,6 +20,8 @@ Module for working with the Grafana v4 API
             grafana_timeout: 3
 """
 
+from salt.exceptions import CommandExecutionError
+
 try:
     import requests
 
@@ -43,6 +45,73 @@ def __virtual__():
             __virtualname__
         ),
     )
+
+
+def _get_datasource_uid(datasourceid, profile):
+    """
+    Grafana removed the ``/api/datasources/<id>`` endpoints, the UID has
+    to be used instead. Resolve the UID of the datasource with the given
+    numeric ID in the current organization.
+    """
+    response = requests.get(
+        f"{profile['grafana_url']}/api/datasources",
+        auth=_get_auth(profile),
+        headers=_get_headers(profile),
+        timeout=profile.get("grafana_timeout", 3),
+    )
+    if response.status_code >= 400:
+        response.raise_for_status()
+    for datasource in response.json():
+        if str(datasource["id"]) == str(datasourceid):
+            return datasource["uid"]
+    raise CommandExecutionError(f"Datasource with id {datasourceid} not found")
+
+
+# Maximum page size of the Grafana search API
+_SEARCH_PAGE_SIZE = 5000
+
+
+def _find_dashboard_uid(slug, profile):
+    """
+    Grafana removed the ``/api/dashboards/db/<slug>`` endpoints, the UID has
+    to be used instead. Resolve the UID of the dashboard in the current
+    organization, ``slug`` can be the UID or the slug of the dashboard.
+
+    A UID match always wins. Slugs are not unique across folders, so if
+    several dashboards share the slug, raise instead of picking one.
+    Return ``None`` if there is no such dashboard.
+    """
+    slug_matches = []
+    page = 1
+    while True:
+        response = requests.get(
+            f"{profile['grafana_url']}/api/search",
+            params={"type": "dash-db", "limit": _SEARCH_PAGE_SIZE, "page": page},
+            auth=_get_auth(profile),
+            headers=_get_headers(profile),
+            timeout=profile.get("grafana_timeout", 3),
+        )
+        if response.status_code >= 400:
+            response.raise_for_status()
+        dashboards = response.json()
+        for dashboard in dashboards:
+            if dashboard.get("uid") == slug:
+                return dashboard["uid"]
+            # The URL has the form /d/<uid>/<slug>
+            if dashboard.get("url", "").rstrip("/").rsplit("/", maxsplit=1)[-1] == slug:
+                slug_matches.append(dashboard)
+        if len(dashboards) < _SEARCH_PAGE_SIZE:
+            break
+        page += 1
+    if len(slug_matches) > 1:
+        found = ", ".join(
+            f"{dashboard['uid']} (folder: {dashboard.get('folderTitle', 'General')})"
+            for dashboard in slug_matches
+        )
+        raise CommandExecutionError(
+            f"Multiple dashboards have the slug {slug}: {found}. Use the UID of the dashboard instead."
+        )
+    return slug_matches[0]["uid"] if slug_matches else None
 
 
 def _get_headers(profile):
@@ -675,17 +744,16 @@ def get_org_address(orgname=None, profile="grafana"):
         profile = __salt__["config.option"](profile)
     if orgname:
         switch_org(orgname, profile)
+    # ``/api/org/address`` was removed, the address is part of the org
     response = requests.get(
-        "{}/api/org/address".format(  # pylint: disable=consider-using-f-string
-            profile["grafana_url"]
-        ),
+        f"{profile['grafana_url']}/api/org",
         auth=_get_auth(profile),
         headers=_get_headers(profile),
         timeout=profile.get("grafana_timeout", 3),
     )
     if response.status_code >= 400:
         response.raise_for_status()
-    return response.json()
+    return response.json()["address"]
 
 
 def update_org_address(orgname=None, profile="grafana", **kwargs):
@@ -1125,10 +1193,9 @@ def update_datasource(datasourceid, profile="grafana", **kwargs):
     kwargs.pop("orgname", None)
     if isinstance(profile, str):
         profile = __salt__["config.option"](profile)
+    uid = _get_datasource_uid(datasourceid, profile)
     response = requests.put(
-        "{}/api/datasources/{}".format(  # pylint: disable=consider-using-f-string
-            profile["grafana_url"], datasourceid
-        ),
+        f"{profile['grafana_url']}/api/datasources/uid/{uid}",
         json=kwargs,
         auth=_get_auth(profile),
         headers=_get_headers(profile),
@@ -1161,10 +1228,9 @@ def delete_datasource(datasourceid, orgname=None, profile="grafana"):
     """
     if isinstance(profile, str):
         profile = __salt__["config.option"](profile)
+    uid = _get_datasource_uid(datasourceid, profile)
     response = requests.delete(
-        "{}/api/datasources/{}".format(  # pylint: disable=consider-using-f-string
-            profile["grafana_url"], datasourceid
-        ),
+        f"{profile['grafana_url']}/api/datasources/uid/{uid}",
         auth=_get_auth(profile),
         headers=_get_headers(profile),
         timeout=profile.get("grafana_timeout", 3),
@@ -1179,7 +1245,8 @@ def get_dashboard(slug, orgname=None, profile="grafana"):
     Get a dashboard.
 
     slug
-        Slug (name) of the dashboard.
+        UID or slug of the dashboard. Slugs are not unique across folders, an
+        error is raised if several dashboards have the same slug.
 
     orgname
         Name of the organization.
@@ -1198,10 +1265,11 @@ def get_dashboard(slug, orgname=None, profile="grafana"):
         profile = __salt__["config.option"](profile)
     if orgname:
         switch_org(orgname, profile)
+    uid = _find_dashboard_uid(slug, profile)
+    if uid is None:
+        return None
     response = requests.get(
-        "{}/api/dashboards/db/{}".format(  # pylint: disable=consider-using-f-string
-            profile["grafana_url"], slug
-        ),
+        f"{profile['grafana_url']}/api/dashboards/uid/{uid}",
         auth=_get_auth(profile),
         headers=_get_headers(profile),
         timeout=profile.get("grafana_timeout", 3),
@@ -1219,7 +1287,8 @@ def delete_dashboard(slug, orgname=None, profile="grafana"):
     Delete a dashboard.
 
     slug
-        Slug (name) of the dashboard.
+        UID or slug of the dashboard. Slugs are not unique across folders, an
+        error is raised if several dashboards have the same slug.
 
     orgname
         Name of the organization.
@@ -1238,10 +1307,11 @@ def delete_dashboard(slug, orgname=None, profile="grafana"):
         profile = __salt__["config.option"](profile)
     if orgname:
         switch_org(orgname, profile)
+    uid = _find_dashboard_uid(slug, profile)
+    if uid is None:
+        raise CommandExecutionError(f"Dashboard {slug} not found")
     response = requests.delete(
-        "{}/api/dashboards/db/{}".format(  # pylint: disable=consider-using-f-string
-            profile["grafana_url"], slug
-        ),
+        f"{profile['grafana_url']}/api/dashboards/uid/{uid}",
         auth=_get_auth(profile),
         headers=_get_headers(profile),
         timeout=profile.get("grafana_timeout", 3),
