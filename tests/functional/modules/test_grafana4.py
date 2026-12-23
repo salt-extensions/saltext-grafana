@@ -7,28 +7,13 @@ Grafana instance in a container (see ``conftest.py``).
 # pylint: disable=unused-argument
 
 import pytest
+from salt.exceptions import CommandExecutionError
 from saltfactories.utils import random_string
 
 pytestmark = [
     pytest.mark.skip_on_windows,
     pytest.mark.slow_test,
 ]
-
-# Grafana removed these endpoints/behaviors, the module has to be adapted.
-# ``strict=True`` makes the suite fail as soon as one of them is fixed,
-# so the marker cannot be forgotten.
-SLUG_ENDPOINT_REMOVED = pytest.mark.xfail(
-    reason="/api/dashboards/db/<slug> was removed in Grafana, use /api/dashboards/uid/<uid>",
-    strict=True,
-)
-DATASOURCE_ID_ENDPOINT_REMOVED = pytest.mark.xfail(
-    reason="/api/datasources/<id> was removed in Grafana, use /api/datasources/uid/<uid>",
-    strict=True,
-)
-ORG_ADDRESS_ENDPOINT_REMOVED = pytest.mark.xfail(
-    reason="/api/org/address was removed in Grafana, the address is part of /api/org",
-    strict=True,
-)
 
 
 @pytest.fixture
@@ -204,7 +189,6 @@ def test_update_org_address(grafana4, profile, org, orgname):
     assert grafana4.get_org(orgname, profile=profile)["address"]["city"] == "Palo Alto"
 
 
-@ORG_ADDRESS_ENDPOINT_REMOVED
 def test_get_org_address(grafana4, profile, org, orgname):
     grafana4.update_org_address(orgname, profile=profile, city="Palo Alto")
     assert grafana4.get_org_address(orgname, profile=profile)["city"] == "Palo Alto"
@@ -251,7 +235,6 @@ def test_get_datasource_returns_none_for_unknown_name(grafana4, profile, org, or
     assert grafana4.get_datasource(random_string("nope-"), orgname, profile=profile) is None
 
 
-@DATASOURCE_ID_ENDPOINT_REMOVED
 def test_update_datasource(grafana4, profile, datasource, orgname, datasource_name):
     grafana4.switch_org(orgname, profile=profile)
     grafana4.update_datasource(
@@ -266,11 +249,18 @@ def test_update_datasource(grafana4, profile, datasource, orgname, datasource_na
     assert updated["url"] == "http://other.invalid:9091"
 
 
-@DATASOURCE_ID_ENDPOINT_REMOVED
 def test_delete_datasource(grafana4, profile, datasource, orgname, datasource_name):
     grafana4.switch_org(orgname, profile=profile)
     grafana4.delete_datasource(datasource["id"], profile=profile)
     assert grafana4.get_datasource(datasource_name, orgname, profile=profile) is None
+
+
+def test_update_and_delete_datasource_with_unknown_id_raise(grafana4, profile, org, orgname):
+    grafana4.switch_org(orgname, profile=profile)
+    with pytest.raises(CommandExecutionError, match="not found"):
+        grafana4.update_datasource(999999, profile=profile, name="x", type="prometheus")
+    with pytest.raises(CommandExecutionError, match="not found"):
+        grafana4.delete_datasource(999999, profile=profile)
 
 
 # Dashboards
@@ -315,14 +305,26 @@ def test_create_update_dashboard_overwrites(grafana4, profile, orgname, dashboar
     assert again["version"] == dashboard["version"] + 1
 
 
-@SLUG_ENDPOINT_REMOVED
 def test_get_dashboard(grafana4, profile, orgname, dashboard, dashboard_title):
     result = grafana4.get_dashboard(dashboard["slug"], orgname, profile=profile)
     assert result is not None
     assert result["title"] == dashboard_title
 
 
-@SLUG_ENDPOINT_REMOVED
+def test_get_dashboard_by_uid(grafana4, profile, orgname, dashboard, dashboard_title):
+    result = grafana4.get_dashboard(dashboard["uid"], orgname, profile=profile)
+    assert result["title"] == dashboard_title
+
+
+def test_get_dashboard_returns_none_for_unknown_dashboard(grafana4, profile, org, orgname):
+    assert grafana4.get_dashboard(random_string("nope-"), orgname, profile=profile) is None
+
+
 def test_delete_dashboard(grafana4, profile, orgname, dashboard):
     grafana4.delete_dashboard(dashboard["slug"], orgname, profile=profile)
     assert grafana4.get_dashboard(dashboard["slug"], orgname, profile=profile) is None
+
+
+def test_delete_dashboard_raises_for_unknown_dashboard(grafana4, profile, org, orgname):
+    with pytest.raises(CommandExecutionError, match="not found"):
+        grafana4.delete_dashboard(random_string("nope-"), orgname, profile=profile)
