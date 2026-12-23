@@ -75,3 +75,41 @@ def test_find_dashboard_uid_detects_ambiguity_across_pages():
         with mock_pages(*pages):
             with pytest.raises(CommandExecutionError, match="Multiple dashboards"):
                 grafana4._find_dashboard_uid("same", profile)
+
+
+def test_find_dashboard_uid_stops_when_the_server_ignores_the_page_parameter():
+    # An older/misbehaving server returns the same (full) page for every request
+    with patch.object(grafana4, "_SEARCH_PAGE_SIZE", 2):
+        page = [search_result("uid1", "one"), search_result("uid2", "two")]
+        with mock_pages(page, page) as rget:
+            assert grafana4._find_dashboard_uid("missing", profile) is None
+    assert rget.call_count == 2
+
+
+def test_find_dashboard_uid_does_not_report_repeated_results_as_ambiguous():
+    with patch.object(grafana4, "_SEARCH_PAGE_SIZE", 1):
+        page = [search_result("uid1", "same")]
+        with mock_pages(page, page):
+            assert grafana4._find_dashboard_uid("same", profile) == "uid1"
+
+
+def test_find_dashboard_uid_raises_when_the_page_limit_is_reached():
+    with (
+        patch.object(grafana4, "_SEARCH_PAGE_SIZE", 1),
+        patch.object(grafana4, "_SEARCH_MAX_PAGES", 3),
+    ):
+        pages = [[search_result(f"uid{i}", f"dash{i}")] for i in range(3)]
+        with mock_pages(*pages) as rget:
+            with pytest.raises(CommandExecutionError, match="after 3 pages"):
+                grafana4._find_dashboard_uid("missing", profile)
+    assert rget.call_count == 3
+
+
+def test_find_dashboard_uid_still_finds_a_match_on_the_last_allowed_page():
+    with (
+        patch.object(grafana4, "_SEARCH_PAGE_SIZE", 1),
+        patch.object(grafana4, "_SEARCH_MAX_PAGES", 3),
+    ):
+        pages = [[search_result(f"uid{i}", f"dash{i}")] for i in range(3)]
+        with mock_pages(*pages):
+            assert grafana4._find_dashboard_uid("uid2", profile) == "uid2"
