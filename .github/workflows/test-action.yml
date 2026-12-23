@@ -24,6 +24,8 @@ jobs:
     env:
       SALT_REQUIREMENT: salt==${{ matrix.salt-version }}
       VENV_PYTHON: ${{ matrix.python-version }}
+      # renovate: datasource=docker depName=grafana/grafana
+      GRAFANA_TAG: "13.4.1"
 
     strategy:
       fail-fast: false
