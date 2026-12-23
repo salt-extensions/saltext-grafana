@@ -7,6 +7,7 @@ Grafana instance in a container (see ``conftest.py``).
 # pylint: disable=unused-argument
 
 import pytest
+import requests
 from salt.exceptions import CommandExecutionError
 from saltfactories.utils import random_string
 
@@ -328,3 +329,42 @@ def test_delete_dashboard(grafana4, profile, orgname, dashboard):
 def test_delete_dashboard_raises_for_unknown_dashboard(grafana4, profile, org, orgname):
     with pytest.raises(CommandExecutionError, match="not found"):
         grafana4.delete_dashboard(random_string("nope-"), orgname, profile=profile)
+
+
+def test_dashboards_with_the_same_slug_in_different_folders(
+    grafana4, profile, org, orgname, dashboard_title
+):
+    """
+    Slugs are not unique across folders: refuse to guess, but the UID always works.
+    """
+    grafana4.switch_org(orgname, profile=profile)
+    created = []
+    for _ in range(2):
+        folder = requests.post(
+            f"{profile['grafana_url']}/api/folders",
+            json={"title": random_string("folder-")},
+            auth=(profile["grafana_user"], profile["grafana_password"]),
+            timeout=15,
+        ).json()
+        created.append(
+            grafana4.create_update_dashboard(
+                profile=profile,
+                dashboard={"title": dashboard_title, "panels": []},
+                folderUid=folder["uid"],
+            )
+        )
+    slug = created[0]["slug"]
+    assert created[1]["slug"] == slug
+
+    with pytest.raises(CommandExecutionError, match="Multiple dashboards"):
+        grafana4.get_dashboard(slug, profile=profile)
+    with pytest.raises(CommandExecutionError, match="Multiple dashboards"):
+        grafana4.delete_dashboard(slug, profile=profile)
+
+    # Nothing was deleted by the failed attempt, the UID is unambiguous
+    assert grafana4.get_dashboard(created[0]["uid"], profile=profile)["title"] == dashboard_title
+    grafana4.delete_dashboard(created[0]["uid"], profile=profile)
+    assert grafana4.get_dashboard(created[0]["uid"], profile=profile) is None
+    assert grafana4.get_dashboard(created[1]["uid"], profile=profile) is not None
+    # With only one dashboard left, the slug is unambiguous again
+    assert grafana4.get_dashboard(slug, profile=profile)["uid"] == created[1]["uid"]

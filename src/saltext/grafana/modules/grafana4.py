@@ -67,28 +67,51 @@ def _get_datasource_uid(datasourceid, profile):
     raise CommandExecutionError(f"Datasource with id {datasourceid} not found")
 
 
+# Maximum page size of the Grafana search API
+_SEARCH_PAGE_SIZE = 5000
+
+
 def _find_dashboard_uid(slug, profile):
     """
     Grafana removed the ``/api/dashboards/db/<slug>`` endpoints, the UID has
     to be used instead. Resolve the UID of the dashboard in the current
-    organization, ``slug`` can be the slug or the UID of the dashboard.
+    organization, ``slug`` can be the UID or the slug of the dashboard.
+
+    A UID match always wins. Slugs are not unique across folders, so if
+    several dashboards share the slug, raise instead of picking one.
     Return ``None`` if there is no such dashboard.
     """
-    response = requests.get(
-        f"{profile['grafana_url']}/api/search",
-        params={"type": "dash-db", "limit": 5000},
-        auth=_get_auth(profile),
-        headers=_get_headers(profile),
-        timeout=profile.get("grafana_timeout", 3),
-    )
-    if response.status_code >= 400:
-        response.raise_for_status()
-    for dashboard in response.json():
-        # The URL has the form /d/<uid>/<slug>
-        dashboard_slug = dashboard.get("url", "").rstrip("/").rsplit("/", maxsplit=1)[-1]
-        if slug in (dashboard.get("uid"), dashboard_slug):
-            return dashboard["uid"]
-    return None
+    slug_matches = []
+    page = 1
+    while True:
+        response = requests.get(
+            f"{profile['grafana_url']}/api/search",
+            params={"type": "dash-db", "limit": _SEARCH_PAGE_SIZE, "page": page},
+            auth=_get_auth(profile),
+            headers=_get_headers(profile),
+            timeout=profile.get("grafana_timeout", 3),
+        )
+        if response.status_code >= 400:
+            response.raise_for_status()
+        dashboards = response.json()
+        for dashboard in dashboards:
+            if dashboard.get("uid") == slug:
+                return dashboard["uid"]
+            # The URL has the form /d/<uid>/<slug>
+            if dashboard.get("url", "").rstrip("/").rsplit("/", maxsplit=1)[-1] == slug:
+                slug_matches.append(dashboard)
+        if len(dashboards) < _SEARCH_PAGE_SIZE:
+            break
+        page += 1
+    if len(slug_matches) > 1:
+        found = ", ".join(
+            f"{dashboard['uid']} (folder: {dashboard.get('folderTitle', 'General')})"
+            for dashboard in slug_matches
+        )
+        raise CommandExecutionError(
+            f"Multiple dashboards have the slug {slug}: {found}. Use the UID of the dashboard instead."
+        )
+    return slug_matches[0]["uid"] if slug_matches else None
 
 
 def _get_headers(profile):
@@ -1222,7 +1245,8 @@ def get_dashboard(slug, orgname=None, profile="grafana"):
     Get a dashboard.
 
     slug
-        Slug or UID of the dashboard.
+        UID or slug of the dashboard. Slugs are not unique across folders, an
+        error is raised if several dashboards have the same slug.
 
     orgname
         Name of the organization.
@@ -1263,7 +1287,8 @@ def delete_dashboard(slug, orgname=None, profile="grafana"):
     Delete a dashboard.
 
     slug
-        Slug or UID of the dashboard.
+        UID or slug of the dashboard. Slugs are not unique across folders, an
+        error is raised if several dashboards have the same slug.
 
     orgname
         Name of the organization.
