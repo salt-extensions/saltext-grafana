@@ -69,6 +69,9 @@ def _get_datasource_uid(datasourceid, profile):
 
 # Maximum page size of the Grafana search API
 _SEARCH_PAGE_SIZE = 5000
+# Upper bound for the number of pages to read (5 million dashboards),
+# so a misbehaving server cannot make the search loop forever.
+_SEARCH_MAX_PAGES = 1000
 
 
 def _find_dashboard_uid(slug, profile):
@@ -82,8 +85,8 @@ def _find_dashboard_uid(slug, profile):
     Return ``None`` if there is no such dashboard.
     """
     slug_matches = []
-    page = 1
-    while True:
+    seen_uids = set()
+    for page in range(1, _SEARCH_MAX_PAGES + 1):
         response = requests.get(
             f"{profile['grafana_url']}/api/search",
             params={"type": "dash-db", "limit": _SEARCH_PAGE_SIZE, "page": page},
@@ -94,7 +97,12 @@ def _find_dashboard_uid(slug, profile):
         if response.status_code >= 400:
             response.raise_for_status()
         dashboards = response.json()
-        for dashboard in dashboards:
+        new_dashboards = [d for d in dashboards if d.get("uid") not in seen_uids]
+        if not new_dashboards:
+            # Empty page, or a server that ignores ``page`` and repeats the same results
+            break
+        seen_uids.update(dashboard.get("uid") for dashboard in new_dashboards)
+        for dashboard in new_dashboards:
             if dashboard.get("uid") == slug:
                 return dashboard["uid"]
             # The URL has the form /d/<uid>/<slug>
@@ -102,7 +110,11 @@ def _find_dashboard_uid(slug, profile):
                 slug_matches.append(dashboard)
         if len(dashboards) < _SEARCH_PAGE_SIZE:
             break
-        page += 1
+    else:
+        raise CommandExecutionError(
+            f"Stopped searching for the dashboard {slug} after {_SEARCH_MAX_PAGES} pages "
+            f"of {_SEARCH_PAGE_SIZE} dashboards. Use the UID of the dashboard instead."
+        )
     if len(slug_matches) > 1:
         found = ", ".join(
             f"{dashboard['uid']} (folder: {dashboard.get('folderTitle', 'General')})"
